@@ -981,3 +981,162 @@ def test_glob_files_dir_globstar_env_example_and_mcp_json(tmp_path):
     helpers_gi, _ = make_helpers(str(tmp_path))
     assert helpers_gi["glob_files"]("dir/**") == ["dir/.env.example"]
     assert helpers_gi["glob_files"]("dir/**", include_ignored=True) == ["dir/.env.example", "dir/.mcp.json"]
+
+
+def test_vendor_and_large_data_files_skipped_in_dir_scans(tmp_path):
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "main.py").write_text("target_token = 1\n")
+    (tmp_path / "vendor" / "pkg").mkdir(parents=True)
+    (tmp_path / "vendor" / "pkg" / "lib.py").write_text("target_token = 2\n")
+    (tmp_path / "third_party" / "sdk").mkdir(parents=True)
+    (tmp_path / "third_party" / "sdk" / "big.json").write_text('{"target_token": 3}\n')
+    (tmp_path / "package-lock.json").write_text('{"name": "target_token"}\n')
+    (tmp_path / "app" / "bundle.min.js").write_text("var target_token=1;")
+    (tmp_path / "app" / "huge.jsonl").write_text('{"k":"target_token"}\n' * 40_000)  # > 512 KiB
+
+    helpers, _ = make_helpers(str(tmp_path))
+    hits = helpers["grep"]("target_token")
+    assert [m["file"] for m in hits] == ["app/main.py"]
+    assert "app/main.py" in helpers["glob_files"]("**/*")
+    assert all("vendor/" not in p and "third_party/" not in p for p in helpers["glob_files"]("**/*"))
+
+    # Explicit target path inside vendor or explicit single data file still works.
+    assert [m["file"] for m in helpers["grep"]("target_token", path="vendor/pkg")] == ["vendor/pkg/lib.py"]
+    assert len(helpers["grep"]("target_token", path="app/huge.jsonl", max_matches=1)) == 1
+
+
+def test_search_excludes_tests_max_per_file_and_fixed_string(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "service.py").write_text(
+        "item[0].run(x)\n" * 25 + "other\n"
+    )
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_service.py").write_text("item[0].run(x)\n")
+    (tmp_path / "src" / "service_test.py").write_text("item[0].run(x)\n")
+    (tmp_path / "src" / "ledger.jsonl").write_text("item[0].run(x)\n")
+
+    helpers, _ = make_helpers(str(tmp_path))
+    # fixed_string=True matches literal brackets/parens without regex escaping
+    hits = helpers["grep"](
+        "item[0].run(x)",
+        exclude_tests=True,
+        exclude=["*.jsonl"],
+        fixed_string=True,
+    )
+    assert len(hits) == 25
+    assert all(h["file"] == "src/service.py" for h in hits)
+
+    # grep_summary defaults to max_per_file=20 and notes omitted count
+    summary = helpers["grep_summary"](
+        "item[0].run(x)",
+        exclude_tests=True,
+        exclude="*.jsonl",
+        fixed_string=True,
+    )
+    assert "(25 matches, showing 20):" in summary
+    assert "+5 more in src/service.py" in summary
+
+    full_summary = helpers["grep_summary"](
+        "item[0].run(x)",
+        exclude_tests=True,
+        exclude="*.jsonl",
+        fixed_string=True,
+        max_per_file=None,
+    )
+    assert "(25 matches):" in full_summary
+    assert "+5 more" not in full_summary
+
+
+def test_tree_include_ignored_shows_gitignored_worktree_but_blocks_secrets(tmp_path):
+    (tmp_path / ".gitignore").write_text(".claude/\n")
+    (tmp_path / ".claude" / "worktrees" / "feat").mkdir(parents=True)
+    (tmp_path / ".claude" / "worktrees" / "feat" / "app.py").write_text("x = 1\n")
+    (tmp_path / ".claude" / "settings.local.json").write_text('{"secret": 1}\n')
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("[core]\n")
+    (tmp_path / ".env").write_text("SECRET=1\n")
+    (tmp_path / "main.py").write_text("x = 1\n")
+
+    helpers, _ = make_helpers(str(tmp_path))
+    default_tree = helpers["tree"](max_depth=4)
+    assert "worktrees" not in default_tree
+    assert "main.py" in default_tree
+
+    ignored_tree = helpers["tree"](max_depth=4, include_ignored=True)
+    assert "worktrees" in ignored_tree
+    assert "app.py" in ignored_tree
+    assert "settings.local.json" not in ignored_tree
+    assert "── .git\n" not in ignored_tree
+    assert "── .env\n" not in ignored_tree
+
+
+def test_read_file_numbered_and_outline_parent_filter_and_line_span(tmp_path):
+    (tmp_path / "svc.py").write_text(
+        "def top():\n"
+        "    return 1\n"
+        "\n"
+        "class Outer:\n"
+        "    class Inner:\n"
+        "        def inner_m(self):\n"
+        "            return 2\n"
+        "    def outer_m(self):\n"
+        "        return 3\n",
+        encoding="utf-8",
+    )
+    helpers, _ = make_helpers(str(tmp_path))
+
+    numbered_all = helpers["read_file"]("svc.py", numbered=True)
+    assert numbered_all.splitlines()[0] == "1: def top():"
+    assert numbered_all.splitlines()[3] == "4: class Outer:"
+
+    numbered_slice = helpers["read_file"]("svc.py", start_line=4, end_line=6, numbered=True)
+    assert numbered_slice == "4: class Outer:\n5:     class Inner:\n6:         def inner_m(self):"
+
+    full_out = helpers["outline"]("svc.py")
+    assert full_out["classes"][0]["line_span"] == [4, 9]
+    assert full_out["functions"][0]["line_span"] == [1, 2]
+
+    outer_filtered = helpers["outline"]("svc.py", parent="Outer")
+    assert [c["name"] for c in outer_filtered["classes"]] == ["Outer", "Inner"]
+    assert [f["qualified"] for f in outer_filtered["functions"]] == ["Outer.outer_m"]
+
+    inner_filtered = helpers["outline"]("svc.py", parent="Outer.Inner")
+    assert [c["qualified"] for c in inner_filtered["classes"]] == ["Outer.Inner"]
+    assert [f["qualified"] for f in inner_filtered["functions"]] == ["Outer.Inner.inner_m"]
+
+
+def test_dot_prefixed_excludes_and_skipped_paths_reporting(tmp_path, monkeypatch):
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "notes.md").write_text("needle\n")
+    (tmp_path / ".hidden_cache.txt").write_text("needle\n")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "keep.py").write_text("needle\n")
+    (tmp_path / "vendor" / "lib").mkdir(parents=True)
+    (tmp_path / "vendor" / "lib" / "dep.py").write_text("needle\n")
+    (tmp_path / "package-lock.json").write_text('{"name": "needle"}\n')
+
+    helpers, _ = make_helpers(str(tmp_path))
+    # Dot-prefixed exclude globs must preserve their leading dot.
+    hits = helpers["grep"](
+        "needle",
+        include_ignored=True,
+        exclude=[".claude/**", ".hidden*"],
+    )
+    hit_files = {m["file"] for m in hits}
+    assert ".claude/notes.md" not in hit_files
+    assert ".hidden_cache.txt" not in hit_files
+    assert "src/keep.py" in hit_files
+
+    # grep_read surfaces skipped vendor dirs and data/lock files.
+    gr = helpers["grep_read"]("needle")
+    assert "vendor" in gr["skipped_vendor_dirs"]
+    assert "package-lock.json" in gr["skipped_data_files"]
+
+    # Truncated banner names skipped vendor dir(s) and data/lock file(s).
+    (tmp_path / "src" / "keep.py").write_text("needle\n" + "x" * 100)
+    monkeypatch.setenv("RLM_MAX_SCAN_BYTES", "10")
+    trunc_helpers, _ = make_helpers(str(tmp_path))
+    summary = trunc_helpers["grep_summary"]("needle")
+    assert summary.startswith("TRUNCATED (")
+    assert "vendor" in summary
+    assert "package-lock.json" in summary

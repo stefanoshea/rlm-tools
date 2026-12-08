@@ -599,3 +599,198 @@ def test_recurse_child_tool_budget_exhausted_marks_result_and_invokes_callback(m
     )
     assert rq_under("audit small.py") == "clean"
     assert len(exhausted_events) == 2
+
+
+def test_batched_query_preserves_completed_results_when_deadline_hits():
+    import time as _time
+    from rlm_tools.llm_bridge import make_llm_query_batched
+
+    def slow_or_fast(prompt: str, context: str = "") -> str:
+        if "slow" in prompt:
+            _time.sleep(2.0)
+            return "too late"
+        return f"done:{prompt}"
+
+    start = _time.monotonic()
+    batched = make_llm_query_batched(
+        slow_or_fast,
+        max_workers=4,
+        deadline=lambda: start + 0.6,
+    )
+    out = batched(["fast1", "slow", "fast2"])
+    elapsed = _time.monotonic() - start
+    assert elapsed < 1.2
+    assert out[0] == "done:fast1"
+    assert out[1].startswith("[TIMEOUT]")
+    assert out[2] == "done:fast2"
+
+
+def test_child_read_file_uses_numbered_lines_and_file_not_found_gives_glob_hint(tmp_path):
+    from rlm_tools.helpers import make_helpers
+
+    (tmp_path / "app" / "services").mkdir(parents=True)
+    (tmp_path / "app" / "services" / "BreakPolicyResolver.php").write_text(
+        "<?php\nclass BreakPolicyResolver {\n    public function resolve() {}\n}\n"
+    )
+    helpers, ws = make_helpers(str(tmp_path))
+    seen_tool_results = []
+    turns = [
+        _Resp([_Block("tool_use", name="read_file", input={"path": "BreakPolicyResolver.php"}, id="t1")], "tool_use"),
+        _Resp([_Block("tool_use", name="read_file", input={"path": "app/services/BreakPolicyResolver.php", "start_line": 2, "end_line": 3}, id="t2")], "tool_use"),
+        _Resp([_Block("text", text="found at app/services/BreakPolicyResolver.php:2")], "end_turn"),
+    ]
+
+    def fake_create(**kwargs):
+        if len(kwargs["messages"]) > 1:
+            seen_tool_results.append(kwargs["messages"][-1]["content"][0]["content"])
+        return turns.pop(0)
+
+    client = MagicMock()
+    client.messages.create.side_effect = fake_create
+    try:
+        rq = make_recursive_query(client=client, helpers=helpers, model="m", max_depth=0)
+        res = rq("check BreakPolicyResolver")
+        assert "app/services/BreakPolicyResolver.php:2" in res
+        assert "glob_files(pattern='**/BreakPolicyResolver.php')" in seen_tool_results[0]
+        assert "2: class BreakPolicyResolver {" in seen_tool_results[1]
+    finally:
+        ws.close()
+
+
+def test_child_budget_exhausted_returns_structured_json_when_child_returns_json_dict(monkeypatch):
+    monkeypatch.setenv("RLM_CHILD_MAX_TOTAL_TOOL_CHARS", "50")
+    monkeypatch.setenv("RLM_CHILD_MAX_TOOL_CHARS", "500")
+
+    turns = [
+        _Resp([_Block("tool_use", name="read_file", input={"path": "big.py"}, id="t1")], "tool_use"),
+        _Resp([_Block("text", text='```json\n{"item": "foo", "claim": "ok"}\n```')], "end_turn"),
+    ]
+    client = MagicMock()
+    client.messages.create.side_effect = lambda **kw: turns.pop(0)
+    over_helpers = {"read_file": MagicMock(return_value="X" * 120)}
+    rq = make_recursive_query(client=client, helpers=over_helpers, model="m", max_depth=0)
+    out = rq("audit foo")
+    parsed = json.loads(out)
+    assert parsed["item"] == "foo"
+    assert parsed["budget_exhausted"] is True
+    assert "[BUDGET_EXHAUSTED]" in parsed["budget_note"]
+
+
+def test_batched_query_catches_futures_timeout_error(monkeypatch):
+    import threading
+    from concurrent.futures import TimeoutError as FuturesTimeoutError
+    from rlm_tools import llm_bridge
+
+    release = threading.Event()
+
+    def slow_fn(prompt: str, context: str = "") -> str:
+        release.wait(timeout=5)
+        return "ok"
+
+    def fake_as_completed(*_args, **_kwargs):
+        raise FuturesTimeoutError("python 3.10 style timeout")
+
+    monkeypatch.setattr(llm_bridge, "as_completed", fake_as_completed)
+    try:
+        batched = llm_bridge.make_llm_query_batched(slow_fn, max_workers=2)
+        out = batched(["p1", "p2"])
+        assert len(out) == 2
+        assert all(item.startswith("[TIMEOUT]") for item in out)
+    finally:
+        release.set()
+
+
+def test_prose_wrapped_json_budget_exhausted_and_openai_gemini_synthesis(monkeypatch):
+    monkeypatch.setenv("RLM_CHILD_MAX_TOTAL_TOOL_CHARS", "40")
+    monkeypatch.setenv("RLM_CHILD_MAX_TOOL_CHARS", "500")
+
+    # 1. Prose-wrapped JSON dict on budget exhaustion still extracts structured dict.
+    turns = [
+        _Resp([_Block("tool_use", name="read_file", input={"path": "big.py"}, id="t1")], "tool_use"),
+        _Resp([_Block("text", text='Here is what I found:\n```json\n{"item": "bar", "claim": "partial"}\n```')], "end_turn"),
+    ]
+    client = MagicMock()
+    client.messages.create.side_effect = lambda **kw: turns.pop(0)
+    rq = make_recursive_query(
+        client=client,
+        helpers={"read_file": MagicMock(return_value="X" * 100)},
+        model="m",
+        max_depth=0,
+    )
+    parsed = json.loads(rq("audit bar"))
+    assert parsed["item"] == "bar"
+    assert parsed["budget_exhausted"] is True
+
+    # 2. OpenAI max_iterations synthesis fallback when budget exhausted with empty last_text.
+    oa_calls = []
+
+    def oa_handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        oa_calls.append(payload)
+        if len(oa_calls) < 3:
+            return httpx.Response(200, json={
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{"id": f"c{len(oa_calls)}", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"big.py"}'}}],
+                    }
+                }]
+            })
+        return httpx.Response(200, json={
+            "choices": [{"message": {"role": "assistant", "content": '{"item": "oa", "claim": "synth"}'}}]
+        })
+
+    oa_client = _OpenAICompatClient(
+        api_key="sk-test",
+        base_url="http://mock.openai.local/v1",
+        transport=httpx.MockTransport(oa_handler),
+    )
+    try:
+        oa_rq = make_recursive_query(
+            client=oa_client,
+            helpers={"read_file": MagicMock(return_value="Y" * 100)},
+            max_depth=0,
+            max_iterations=2,
+        )
+        oa_parsed = json.loads(oa_rq("audit oa"))
+        assert oa_parsed["item"] == "oa"
+        assert oa_parsed["budget_exhausted"] is True
+        assert len(oa_calls) == 3
+        assert "tools" not in oa_calls[2]
+    finally:
+        oa_client.close()
+
+    # 3. Gemini max_iterations synthesis fallback when budget exhausted with empty last_text.
+    gem_calls = []
+
+    class GemFake:
+        class interactions:
+            @staticmethod
+            def create(**kwargs):
+                gem_calls.append(kwargs)
+                if len(gem_calls) < 3:
+                    return SimpleNamespace(
+                        id=f"ix-{len(gem_calls)}",
+                        status="requires_action",
+                        output_text="",
+                        steps=[SimpleNamespace(type="function_call", id=f"fc-{len(gem_calls)}", name="read_file", arguments={"path": "big.py"})],
+                    )
+                return SimpleNamespace(
+                    id="ix-3",
+                    status="completed",
+                    output_text='{"item": "gem", "claim": "synth"}',
+                    steps=[],
+                )
+
+    gem_rq = make_recursive_query(
+        client=GemFake(),
+        helpers={"read_file": MagicMock(return_value="Z" * 100)},
+        max_depth=0,
+        max_iterations=2,
+    )
+    gem_parsed = json.loads(gem_rq("audit gem"))
+    assert gem_parsed["item"] == "gem"
+    assert gem_parsed["budget_exhausted"] is True
+    assert len(gem_calls) == 3
+    assert "tools" not in gem_calls[2]

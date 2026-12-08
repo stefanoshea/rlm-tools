@@ -169,3 +169,29 @@ def test_base_exception_in_sandbox_does_not_kill_worker(tmp_path):
         assert alive.stdout.strip() == "alive"
     finally:
         sandbox.close()
+
+
+def test_safe_type_and_name_cannot_bypass_sandbox(tmp_path):
+    sandbox = Sandbox(base_path=str(tmp_path), max_output_chars=10_000)
+    try:
+        # 3-arg type() class creation blocked
+        assert "TypeError" in sandbox.execute("type('X', (), {})").error
+        # type(int) / type(type) / type(object()) cannot produce a callable metaclass or object
+        res = sandbox.execute("t = type(int)\nt('X', (), {})")
+        assert res.error is not None and "TypeError" in res.error
+        assert "PermissionError" in sandbox.execute("int.mro()").error
+        assert "PermissionError" in sandbox.execute("().__class__").error
+        # __name__ is read-only (Store / Del blocked)
+        assert "PermissionError" in sandbox.execute("def f(): pass\nf.__name__ = 'hacked'").error
+        assert "PermissionError" in sandbox.execute("def f(): pass\ndel f.__name__").error
+        # HelperProxy internals stay hidden even through type()
+        proxy_type_res = sandbox.execute("print(type(read_file).__name__)")
+        assert proxy_type_res.error is None
+        assert "HelperProxy" in proxy_type_res.stdout
+        assert "AttributeError" in sandbox.execute("print(type(read_file)._conn)").error or "PermissionError" in sandbox.execute("print(type(read_file)._conn)").error
+        # Stdlib Pattern object gets safe opaque ref
+        pat_res = sandbox.execute("print(type(re.compile('a')).__name__)")
+        assert pat_res.error is None
+        assert "Pattern" in pat_res.stdout
+    finally:
+        sandbox.close()

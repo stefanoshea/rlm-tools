@@ -87,3 +87,19 @@ def test_starting_and_active_sessions_cannot_expire():
     assert manager.cleanup_expired() == []
     session.last_used -= 61
     assert manager.cleanup_expired() == [session_id]
+
+
+def test_list_other_sessions_info_marks_stale_and_active():
+    manager = SessionManager(max_sessions=5, timeout_minutes=5, idle_evict_seconds=60.0)
+    s1 = manager.create(path="/tmp/one", query="q1")
+    s2 = manager.create(path="/tmp/two", query="q2")
+    s3 = manager.create(path="/tmp/three", query="q3")
+    manager.get(s1).last_used -= 90
+
+    with manager.use(s2):
+        info = manager.list_other_sessions_info(s3)
+        by_id = {entry["session_id"]: entry for entry in info}
+        assert by_id[s1]["stale"] is True
+        assert by_id[s1]["active"] is False
+        assert by_id[s2]["active"] is True
+        assert by_id[s2]["stale"] is False

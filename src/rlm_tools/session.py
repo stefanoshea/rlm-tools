@@ -182,6 +182,35 @@ class SessionManager:
                 )
             ]
 
+    def list_other_sessions_info(
+        self,
+        exclude_session_id: str,
+        stale_after_seconds: float | None = None,
+    ) -> list[dict]:
+        threshold = (
+            self._idle_evict_seconds
+            if stale_after_seconds is None
+            else max(0.0, float(stale_after_seconds))
+        )
+        now = time.time()
+        with self._lock:
+            self._cleanup_expired_locked()
+            items: list[dict] = []
+            for sid, s in sorted(
+                ((sid, s) for sid, s in self._sessions.items() if sid != exclude_session_id),
+                key=lambda kv: kv[1].created_at,
+            ):
+                idle = int(max(0.0, now - s.last_used))
+                active = bool(s._active_operations)
+                items.append({
+                    "session_id": sid,
+                    "path": s.path,
+                    "idle_seconds": idle,
+                    "active": active,
+                    "stale": (not active) and (idle >= threshold),
+                })
+            return items
+
     def cleanup_expired(self) -> list[str]:
         with self._lock:
             self._cleanup_expired_locked()

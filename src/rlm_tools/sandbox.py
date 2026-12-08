@@ -1,6 +1,9 @@
+import os
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -16,8 +19,83 @@ from rlm_tools.worker_protocol import (
 )
 
 
-_WORKER_RESPONSE_GRACE_SECONDS = 1
+_WORKER_RESPONSE_GRACE_SECONDS = 5
 _WORKER_STARTUP_TIMEOUT_SECONDS = 20
+
+_WORKER_SOURCE_FILES = (
+    "_worker_entry.py",
+    "worker_protocol.py",
+    "worker_runtime.py",
+    "worker_isolation.py",
+)
+
+
+def _capture_import_time_paths() -> tuple[str | None, str | None, dict[str, bytes]]:
+    try:
+        real_exe = os.path.realpath(sys.executable) if sys.executable else None
+    except OSError:
+        real_exe = None
+    base_exe = getattr(sys, "_base_executable", None)
+    pkg_dir = Path(__file__).resolve().parent
+    snapshot: dict[str, bytes] = {}
+    for filename in _WORKER_SOURCE_FILES:
+        src_path = pkg_dir / filename
+        try:
+            if src_path.is_file():
+                snapshot[filename] = src_path.read_bytes()
+        except OSError:
+            pass
+    return real_exe, base_exe, snapshot
+
+
+_IMPORT_TIME_REAL_EXECUTABLE, _IMPORT_TIME_BASE_EXECUTABLE, _WORKER_SOURCE_SNAPSHOT = (
+    _capture_import_time_paths()
+)
+
+
+def _is_executable_file(path: str | None) -> bool:
+    return bool(path and os.path.isfile(path) and os.access(path, os.X_OK))
+
+
+def _resolve_worker_python() -> str:
+    candidates = [
+        sys.executable,
+        _IMPORT_TIME_REAL_EXECUTABLE,
+        _IMPORT_TIME_BASE_EXECUTABLE,
+        shutil.which(f"python{sys.version_info.major}.{sys.version_info.minor}"),
+        shutil.which("python3"),
+    ]
+    for candidate in candidates:
+        if _is_executable_file(candidate):
+            return candidate  # type: ignore[return-value]
+    raise RuntimeError(
+        "Sandbox worker Python interpreter not found "
+        f"(sys.executable={sys.executable!r} no longer exists; uv cache may have been pruned). "
+        "Restart the MCP server."
+    )
+
+
+def _resolve_worker_entry() -> tuple[Path, tempfile.TemporaryDirectory | None]:
+    direct = Path(__file__).resolve().with_name("_worker_entry.py")
+    if direct.is_file():
+        return direct, None
+    if all(name in _WORKER_SOURCE_SNAPSHOT for name in _WORKER_SOURCE_FILES):
+        tmpdir = tempfile.TemporaryDirectory(prefix="rlm-worker-")
+        try:
+            os.chmod(tmpdir.name, 0o700)
+            pkg_dir = Path(tmpdir.name) / "rlm_tools"
+            pkg_dir.mkdir(mode=0o700)
+            (pkg_dir / "__init__.py").write_bytes(b"")
+            for filename, payload in _WORKER_SOURCE_SNAPSHOT.items():
+                (pkg_dir / filename).write_bytes(payload)
+        except Exception:
+            tmpdir.cleanup()
+            raise
+        return pkg_dir / "_worker_entry.py", tmpdir
+    raise RuntimeError(
+        f"Sandbox worker entry script missing ({direct}) and no source snapshot available. "
+        "Restart the MCP server."
+    )
 
 
 @dataclass
@@ -40,6 +118,7 @@ class Sandbox:
         cpu_seconds: int = 600,
         *,
         base_is_canonical: bool = False,
+        extra_paths: list[str] | tuple[str, ...] | None = None,
     ):
         self._base_path = base_path
         self._max_output_chars = max_output_chars
@@ -68,21 +147,25 @@ class Sandbox:
             memory_tracker=self._track_memory,
             base_is_canonical=base_is_canonical,
             deadline=self.execution_deadline,
+            extra_paths=extra_paths,
         )
         self._tools: dict[str, object] = dict(self._helpers)
         self._parent_conn: WorkerChannel | None = None
         self._process: subprocess.Popen | None = None
+        self._worker_temp_dir: tempfile.TemporaryDirectory | None = None
 
         try:
             if sys.platform not in {"darwin", "linux"}:
                 raise RuntimeError(f"OS confinement is unavailable on {sys.platform}")
+            worker_python = _resolve_worker_python()
+            worker_entry, self._worker_temp_dir = _resolve_worker_entry()
             parent, child = socket.socketpair()
             self._parent_conn = WorkerChannel(parent)
             with child:
                 self._process = subprocess.Popen(
                     [
-                        sys.executable, "-I", "-S", "-B",
-                        str(Path(__file__).resolve().with_name("_worker_entry.py")),
+                        worker_python, "-I", "-S", "-B",
+                        str(worker_entry),
                         str(child.fileno()),
                         str(self._max_output_chars),
                         str(self._execution_timeout_seconds),
@@ -130,6 +213,11 @@ class Sandbox:
         """The server-side exploration helpers (read_file, grep, ...)."""
         return dict(self._helpers)
 
+    @property
+    def extra_aliases(self) -> dict[str, str]:
+        """Mapping of '@alias' names to canonical directory paths for extra_paths roots."""
+        return dict(getattr(self._workspace, "extra_aliases", {}))
+
     def _handle_helper_call(self, message: dict, response_deadline: float) -> float:
         name = message.get("name")
         args = message.get("args")
@@ -164,16 +252,21 @@ class Sandbox:
         """Return the active execution's absolute monotonic deadline, if any."""
         return self._execution_deadline
 
-    def execute(self, code: str) -> ExecutionResult:
+    def execute(self, code: str, timeout_seconds: int | None = None) -> ExecutionResult:
+        if timeout_seconds is not None and timeout_seconds <= 0:
+            raise ValueError("Execution timeout_seconds must be positive")
+        effective_timeout = (
+            self._execution_timeout_seconds if timeout_seconds is None else timeout_seconds
+        )
         with self._worker_lock:
             if self._parent_conn.closed:
                 return self._unavailable_result()
-            deadline = time.monotonic() + self._execution_timeout_seconds
+            deadline = time.monotonic() + effective_timeout
             self._execution_deadline = deadline
             try:
-                return self._execute(code, deadline)
+                return self._execute(code, deadline, effective_timeout)
             except TimeoutError:
-                return self._expire_execution()
+                return self._expire_execution(effective_timeout)
             except (EOFError, OSError, WorkerProtocolError):
                 self._close_worker(graceful=False)
                 return self._unavailable_result()
@@ -188,31 +281,47 @@ class Sandbox:
             memory_bytes_used=self.memory_bytes_used,
         )
 
-    def _expire_execution(self) -> ExecutionResult:
+    def _expire_execution(self, timeout_seconds: int | None = None) -> ExecutionResult:
+        effective = self._execution_timeout_seconds if timeout_seconds is None else timeout_seconds
         self._worker_unavailable_error = "RuntimeError: Sandbox worker was closed after an execution timeout"
         self._close_worker(graceful=False)
         return self._unavailable_result(
-            f"TimeoutError: Worker did not return after {self._execution_timeout_seconds} seconds. "
+            f"TimeoutError: Worker did not return after {effective} seconds. "
             "Worker state was discarded."
         )
 
-    def _execute(self, code: str, deadline: float) -> ExecutionResult:
+    def _execute(self, code: str, deadline: float, effective_timeout: int) -> ExecutionResult:
         response_deadline = deadline + _WORKER_RESPONSE_GRACE_SECONDS
+        payload: dict[str, object] = {"type": "execute", "code": code}
+        if effective_timeout != self._execution_timeout_seconds:
+            payload["timeout_seconds"] = effective_timeout
         try:
-            send_message(self._parent_conn, {"type": "execute", "code": code}, deadline)
+            send_message(self._parent_conn, payload, deadline)
         except WorkerProtocolError as exc:
             return self._unavailable_result(f"ValueError: {exc}")
 
         while True:
             if not self._parent_conn.poll(max(0, response_deadline - time.monotonic())):
-                return self._expire_execution()
+                return self._expire_execution(effective_timeout)
 
             message = receive_message(self._parent_conn, response_deadline)
             kind = message.get("type")
 
             if kind == "helper_call":
                 if time.monotonic() >= deadline:
-                    return self._expire_execution()
+                    response_deadline = max(
+                        response_deadline, time.monotonic() + _WORKER_RESPONSE_GRACE_SECONDS
+                    )
+                    send_message(
+                        self._parent_conn,
+                        {
+                            "type": "helper_result",
+                            "value": None,
+                            "error": f"TimeoutError: Execution timed out after {effective_timeout} seconds",
+                        },
+                        response_deadline,
+                    )
+                    continue
                 response_deadline = self._handle_helper_call(message, response_deadline)
                 continue
 
@@ -292,7 +401,15 @@ class Sandbox:
             try:
                 self._close_worker()
             finally:
-                self._workspace.close()
+                try:
+                    self._workspace.close()
+                finally:
+                    if self._worker_temp_dir is not None:
+                        try:
+                            self._worker_temp_dir.cleanup()
+                        except Exception:
+                            pass
+                        self._worker_temp_dir = None
 
     def _close_worker(self, graceful: bool = True) -> None:
         if self._parent_conn is not None and not self._parent_conn.closed:

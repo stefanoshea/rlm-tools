@@ -40,8 +40,9 @@ def _record(metric: TaskMetric, name: str, args: dict, response: str, elapsed: f
 async def _rlm_call(metric, tool, **args):
     with Timer() as timer:
         response = await tool(**args)
-    _record(metric, tool.__name__, args, response, timer.elapsed)
-    result = json.loads(response)
+    serialized = json.dumps(response) if isinstance(response, dict) else response
+    _record(metric, tool.__name__, args, serialized, timer.elapsed)
+    result = response if isinstance(response, dict) else json.loads(response)
     assert not result.get("error"), result
     return result
 

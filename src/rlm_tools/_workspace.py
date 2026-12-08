@@ -38,6 +38,10 @@ _SKIP_DIRS = {
     "__pypackages__", ".eggs",
 }
 
+_DEFAULT_VENDOR_DIRS = frozenset({
+    "vendor", "third_party", "bower_components", ".terraform", ".gradle", ".yarn",
+})
+
 
 def _positive_int_env(name: str, default: int) -> int:
     raw = os.environ.get(name, "").strip()
@@ -301,6 +305,11 @@ class ScanBudget:
     files_skipped: int = 0
     oversized_files: list[str] = field(default_factory=list)
     oversized_count: int = 0
+    skipped_vendor_dirs: list[str] = field(default_factory=list)
+    skipped_vendor_count: int = 0
+    skipped_data_files: list[str] = field(default_factory=list)
+    skipped_data_count: int = 0
+    last_dir_scanned: str = ""
     max_bytes: int = field(init=False)
     max_entries: int = field(init=False)
     max_seconds: float = field(init=False)
@@ -326,6 +335,16 @@ class ScanBudget:
         self.oversized_count += 1
         if len(self.oversized_files) < 5:
             self.oversized_files.append(f"{path} ({size_bytes / (1024 * 1024):.2f} MiB)")
+
+    def record_vendor_dir(self, path: str) -> None:
+        self.skipped_vendor_count += 1
+        if len(self.skipped_vendor_dirs) < 5 and path not in self.skipped_vendor_dirs:
+            self.skipped_vendor_dirs.append(path)
+
+    def record_data_file(self, path: str) -> None:
+        self.skipped_data_count += 1
+        if len(self.skipped_data_files) < 5 and path not in self.skipped_data_files:
+            self.skipped_data_files.append(path)
 
     def has_time(self) -> bool:
         if time.monotonic() >= self.deadline:
@@ -376,9 +395,19 @@ class ScanBudget:
         else:
             visited = max(0, self.max_entries - (self.entries or 0))
             progress = f"after {visited:,} entries visited"
+        if self.last_dir_scanned:
+            progress += f" at '{self.last_dir_scanned}'"
+        extras: list[str] = []
+        if self.skipped_vendor_count:
+            vendor_names = f" [{', '.join(self.skipped_vendor_dirs)}]" if self.skipped_vendor_dirs else ""
+            extras.append(f"{self.skipped_vendor_count} vendor dir(s){vendor_names}")
+        if self.skipped_data_count:
+            data_names = f" [{', '.join(self.skipped_data_files)}]" if self.skipped_data_files else ""
+            extras.append(f"{self.skipped_data_count} large data/lock file(s){data_names}")
+        extra_note = f"; auto-skipped {', '.join(extras)}" if extras else ""
         return (
-            f"TRUNCATED ({detail}; scan truncated {progress}"
-            " — pass allow_partial=True or narrow path=, max_depth=, or pattern to complete)"
+            f"TRUNCATED ({detail}; scan truncated {progress}{extra_note}"
+            " — pass allow_partial=True or narrow path=, max_depth=, exclude=, or pattern to complete)"
         )
 
 
@@ -577,9 +606,11 @@ class Workspace:
         include_hidden: bool = False,
         include_hidden_dirs: bool = False,
         respect_gitignore: bool = True,
+        skip_vendor_dirs: bool = True,
         ancestor_layers: tuple[tuple[tuple[str, ...], tuple[_GitIgnoreRule, ...]], ...] = (),
     ) -> tuple[list[tuple[bool, str]], tuple[tuple[tuple[str, ...], tuple[_GitIgnoreRule, ...]], ...]]:
         """Return filtered sorted-ready (is_dir, name) entries and updated gitignore layers."""
+        budget.last_dir_scanned = str(relative) if relative.parts else "."
         try:
             dir_st = os.fstat(fd)
             dir_sig = (dir_st.st_dev, dir_st.st_ino, dir_st.st_mtime_ns, dir_st.st_ctime_ns)
@@ -646,6 +677,9 @@ class Workspace:
                 if not is_dir:
                     budget.files_skipped += 1
                 continue
+            if is_dir and skip_vendor_dirs and name in _DEFAULT_VENDOR_DIRS:
+                budget.record_vendor_dir(os.path.join(*entry_parts))
+                continue
             if from_cache and not is_dir:
                 try:
                     st = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -666,6 +700,7 @@ class Workspace:
         include_hidden_dirs: bool = False,
         select_directory=None,
         respect_gitignore: bool = True,
+        skip_vendor_dirs: bool = True,
         _ancestor_layers=None,
     ):
         """Yield each regular file while its parent directory is open."""
@@ -686,6 +721,7 @@ class Workspace:
             include_hidden=include_hidden,
             include_hidden_dirs=include_hidden_dirs,
             respect_gitignore=respect_gitignore,
+            skip_vendor_dirs=skip_vendor_dirs,
             ancestor_layers=_ancestor_layers,
         )
         for is_dir, name in entries:
@@ -705,6 +741,7 @@ class Workspace:
                             include_hidden_dirs=include_hidden_dirs,
                             select_directory=select_directory,
                             respect_gitignore=respect_gitignore,
+                            skip_vendor_dirs=skip_vendor_dirs,
                             _ancestor_layers=layers,
                         )
                 except OSError:

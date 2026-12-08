@@ -12,10 +12,12 @@ from fnmatch import translate
 import re2
 
 from rlm_tools._workspace import (
+    _DEFAULT_VENDOR_DIRS,
     MAX_PATH_BYTES,
     MAX_PATH_DEPTH,
     ScanBudget,
     Workspace,
+    _compile_gitignore_glob,
 )
 
 
@@ -39,6 +41,89 @@ _LINE_SEPARATOR = re.compile(r"[\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 _PATTERN_ESCAPE = re.compile(r"\\Q.*?(?:\\E|$)|\\.", re.DOTALL)
 _PUSH_SCOPE = object()
 _POP_SCOPE = object()
+
+_LOCK_OR_GENERATED_FILENAMES = frozenset({
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "composer.lock",
+    "uv.lock", "Cargo.lock", "poetry.lock", "Gemfile.lock", "Podfile.lock",
+})
+_GENERATED_SUFFIXES = (".min.js", ".min.css", ".map")
+_DATA_EXTENSIONS = frozenset({".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".sql", ".svg", ".xml"})
+_LARGE_DATA_FILE_BYTES = 512 * 1024
+_TEST_DIR_NAMES = frozenset({"tests", "test", "__tests__", "spec", "specs", "eval_tests"})
+_TEST_FILE_RE = re2.compile(
+    r"^(?:test_.*|.*_test\.(?:py|go)|.*\.(?:test|spec)\.[^/]+|.*Test\.(?:php|java)|.*Tests\.swift|conftest\.py)$"
+)
+_MAX_EXCLUDE_PATTERNS = 100
+
+
+def _compile_exclude_matcher(
+    exclude: list[str] | tuple[str, ...] | str | None,
+    exclude_tests: bool = False,
+) -> Callable[[tuple[str, ...], bool], bool] | None:
+    if exclude is None and not exclude_tests:
+        return None
+    if exclude is None:
+        raw_patterns: list[str] = []
+    elif isinstance(exclude, str):
+        raw_patterns = [exclude]
+    elif isinstance(exclude, (list, tuple)):
+        if len(exclude) > _MAX_EXCLUDE_PATTERNS:
+            raise ValueError(f"exclude accepts at most {_MAX_EXCLUDE_PATTERNS} patterns")
+        raw_patterns = list(exclude)
+    else:
+        raise TypeError("exclude must be a glob string or sequence of glob strings")
+
+    path_rules: list[tuple[object, bool]] = []
+    component_rules: list[tuple[object, bool]] = []
+    for raw in raw_patterns:
+        if not isinstance(raw, str):
+            raise TypeError("exclude patterns must be strings")
+        pat = raw.strip()
+        if not pat:
+            continue
+        if len(pat) > MAX_PATTERN_LENGTH:
+            raise ValueError("Exclude pattern exceeds the length limit")
+        dir_only = pat.endswith("/")
+        pat = pat.rstrip("/")
+        while pat.startswith("./"):
+            pat = pat[2:]
+        pat = pat.lstrip("/")
+        if not pat:
+            continue
+        if "/" in pat:
+            path_rules.append((_compile_gitignore_glob(pat), dir_only))
+            if not pat.endswith("**"):
+                path_rules.append((_compile_gitignore_glob(f"{pat}/**"), False))
+        else:
+            component_rules.append((_compile_gitignore_glob(pat), dir_only))
+
+    def is_excluded(parts: tuple[str, ...], is_dir: bool) -> bool:
+        if not parts:
+            return False
+        if exclude_tests:
+            dir_parts = parts if is_dir else parts[:-1]
+            if any(part in _TEST_DIR_NAMES for part in dir_parts):
+                return True
+            if not is_dir and _TEST_FILE_RE.match(parts[-1]) is not None:
+                return True
+        if path_rules:
+            rel_str = "/".join(parts)
+            for regex, dir_only in path_rules:
+                if dir_only and not is_dir:
+                    continue
+                if regex.match(rel_str) is not None:
+                    return True
+        if component_rules:
+            for idx, part in enumerate(parts):
+                part_is_dir = is_dir or idx < len(parts) - 1
+                for regex, dir_only in component_rules:
+                    if dir_only and not part_is_dir:
+                        continue
+                    if regex.match(part) is not None:
+                        return True
+        return False
+
+    return is_excluded
 
 _BINARY_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".avif",
@@ -303,14 +388,86 @@ def make_helpers(
     *,
     base_is_canonical: bool = False,
     deadline: Callable[[], float | None] | None = None,
+    extra_paths: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[dict, Workspace]:
     workspace = Workspace(base_path, canonical=base_is_canonical)
-    file_cache: collections.OrderedDict[pathlib.Path, tuple[tuple[int, ...], str, int]] = collections.OrderedDict()
+    workspaces: list[tuple[str, Workspace]] = [("", workspace)]
+    alias_map: dict[str, tuple[int, Workspace]] = {}
+    used_aliases = {"primary"}
+    try:
+        for idx, raw_extra in enumerate(extra_paths or (), 1):
+            extra_ws = Workspace(raw_extra, canonical=base_is_canonical)
+            raw_alias = extra_ws.base.name.lstrip(".") or f"root_{idx}"
+            raw_alias = raw_alias.replace("/", "_")
+            alias = raw_alias
+            suffix = 2
+            while alias in used_aliases:
+                alias = f"{raw_alias}_{suffix}"
+                suffix += 1
+            used_aliases.add(alias)
+            ws_idx = len(workspaces)
+            workspaces.append((alias, extra_ws))
+            alias_map[alias] = (ws_idx, extra_ws)
+    except Exception:
+        for _, ws in workspaces:
+            try:
+                ws.close()
+            except Exception:
+                pass
+        raise
+
+    workspace.extra_aliases = {alias: str(ws.base) for alias, ws in workspaces[1:]}
+    if len(workspaces) > 1:
+        _orig_primary_close = workspace.close
+
+        def _close_all_workspaces() -> None:
+            try:
+                _orig_primary_close()
+            finally:
+                for _, extra_ws in workspaces[1:]:
+                    try:
+                        extra_ws.close()
+                    except Exception:
+                        pass
+
+        workspace.close = _close_all_workspaces
+
+    file_cache: collections.OrderedDict[tuple[int, pathlib.Path], tuple[tuple[int, ...], str, int]] = collections.OrderedDict()
     cache_bytes = 0
     cache_lock = threading.Lock()
-    ast_cache: collections.OrderedDict[tuple[pathlib.Path, tuple[int, ...]], tuple[ast.Module, list[str]]] = (
+    ast_cache: collections.OrderedDict[tuple[int, pathlib.Path, tuple[int, ...]], tuple[ast.Module, list[str]]] = (
         collections.OrderedDict()
     )
+
+    def _parse_alias_target(raw: str, default_sub: str) -> tuple[int, Workspace, str, str] | None:
+        if len(workspaces) <= 1 or not raw.startswith("@"):
+            return None
+        rest = raw[1:]
+        alias, sep, sub = rest.partition("/")
+        entry = alias_map.get(alias)
+        if entry is None:
+            available = ", ".join(f"@{a}" for a in alias_map)
+            raise FileNotFoundError(
+                f"Unknown extra root alias '@{alias}' (available: {available})"
+            )
+        ws_idx, extra_ws = entry
+        local = sub if sep and sub else default_sub
+        return ws_idx, extra_ws, local, f"@{alias}/"
+
+    def _resolve_ws(path: str) -> tuple[int, Workspace, str, str]:
+        if len(workspaces) == 1:
+            return 0, workspace, path, ""
+        aliased = _parse_alias_target(path, ".")
+        if aliased is not None:
+            return aliased
+        supplied = pathlib.Path(path)
+        if supplied.is_absolute():
+            if supplied.is_relative_to(workspace.base) or supplied.is_relative_to(workspace._supplied_base):
+                return 0, workspace, path, ""
+            for ws_idx, (alias, extra_ws) in enumerate(workspaces[1:], 1):
+                if supplied.is_relative_to(extra_ws.base) or supplied.is_relative_to(extra_ws._supplied_base):
+                    return ws_idx, extra_ws, path, f"@{alias}/"
+        return 0, workspace, path, ""
 
     def evict_cache(bytes_to_free: int | None = None) -> int:
         nonlocal cache_bytes
@@ -323,7 +480,8 @@ def make_helpers(
                 freed += entry_size
                 if memory_tracker is not None and entry_size > 0:
                     memory_tracker(-entry_size)
-        workspace.clear_dir_cache()
+        for _, ws in workspaces:
+            ws.clear_dir_cache()
         return freed
 
     workspace._evict_file_cache = evict_cache
@@ -342,7 +500,7 @@ def make_helpers(
             raise ValueError("max_bytes_read must be non-negative")
         return min(MAX_FILE_BYTES, max_bytes_read)
 
-    def _evict_oldest_locked(exclude: pathlib.Path | None = None) -> bool:
+    def _evict_oldest_locked(exclude: tuple[int, pathlib.Path] | None = None) -> bool:
         nonlocal cache_bytes
         for key in list(file_cache):
             if key == exclude:
@@ -358,17 +516,19 @@ def make_helpers(
         nonlocal cache_bytes
         if not budget.has_time():
             raise TimeoutError("Workspace read deadline exceeded")
-        target = workspace.relative(path)
-        with workspace.open(target) as (fd, info):
+        ws_idx, target_ws, local_path, _ = _resolve_ws(path)
+        target = target_ws.relative(local_path)
+        cache_key = (ws_idx, target)
+        with target_ws.open(target) as (fd, info):
             if not stat.S_ISREG(info.st_mode):
                 raise IsADirectoryError(str(target))
             version = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
             with cache_lock:
-                cached = file_cache.get(target)
+                cached = file_cache.get(cache_key)
                 if cached is not None and cached[0] == version:
                     _, content, size = cached
                     if size <= limit and info.st_size <= limit:
-                        file_cache.move_to_end(target)
+                        file_cache.move_to_end(cache_key)
                         return content
 
             content, complete = _read_text(fd, info, limit, budget)
@@ -377,14 +537,14 @@ def make_helpers(
                 return _text_limit(content, limit) + _TRUNCATION
             with cache_lock:
                 if size <= MAX_BATCH_BYTES:
-                    cached = file_cache.get(target)
+                    cached = file_cache.get(cache_key)
                     old_size = cached[2] if cached is not None else 0
                     delta = size - old_size
                     while (
                         (cached is None and len(file_cache) >= MAX_CACHE_FILES)
                         or cache_bytes + delta > MAX_BATCH_BYTES
                     ):
-                        if not _evict_oldest_locked(exclude=target):
+                        if not _evict_oldest_locked(exclude=cache_key):
                             break
                     if (
                         (cached is not None or len(file_cache) < MAX_CACHE_FILES)
@@ -396,10 +556,10 @@ def make_helpers(
                                     memory_tracker(delta)
                                     break
                                 except MemoryError:
-                                    if not _evict_oldest_locked(exclude=target):
+                                    if not _evict_oldest_locked(exclude=cache_key):
                                         raise
-                        file_cache[target] = (version, content, size)
-                        file_cache.move_to_end(target)
+                        file_cache[cache_key] = (version, content, size)
+                        file_cache.move_to_end(cache_key)
                         cache_bytes += delta
                 return content
 
@@ -408,9 +568,10 @@ def make_helpers(
         max_bytes_read: int | None = None,
         start_line: int | None = None,
         end_line: int | None = None,
+        numbered: bool = False,
     ) -> str:
         limit = byte_limit(max_bytes_read)
-        if start_line is None and end_line is None:
+        if not numbered and start_line is None and end_line is None:
             return read(path, limit, new_budget())
         if start_line is not None and (type(start_line) is not int or start_line < 1):
             raise ValueError("start_line must be a positive integer")
@@ -426,7 +587,11 @@ def make_helpers(
         lines = _split_source_lines(content)
         start_idx = (start_line - 1) if start_line is not None else 0
         sliced = lines[start_idx:end_line]
-        joined = "\n".join(sliced)
+        if numbered:
+            base_line = start_idx + 1
+            joined = "\n".join(f"{base_line + offset}: {line}" for offset, line in enumerate(sliced))
+        else:
+            joined = "\n".join(sliced)
         out_truncated = was_truncated and (end_line is None or end_line > len(lines))
         if len(joined.encode("utf-8")) > limit:
             return _text_limit(joined, limit) + _TRUNCATION
@@ -465,9 +630,20 @@ def make_helpers(
         budget: ScanBudget,
         *,
         line_bytes_limit: int = MAX_GREP_LINE_BYTES,
+        max_per_file: int | None = None,
+        omitted_per_file: dict[str, int] | None = None,
+        exclude: list[str] | tuple[str, ...] | str | None = None,
+        exclude_tests: bool = False,
+        fixed_string: bool = False,
+        include_ignored: bool = False,
     ) -> list[dict]:
+        if max_per_file is not None and (type(max_per_file) is not int or max_per_file < 1):
+            raise ValueError("max_per_file must be a positive integer")
+        if fixed_string:
+            pattern = re.escape(pattern)
         if len(pattern) > MAX_PATTERN_LENGTH:
             raise ValueError("Regex pattern exceeds the length limit")
+        exclude_fn = _compile_exclude_matcher(exclude, exclude_tests=exclude_tests)
         options = re2.Options()
         options.max_mem = REGEX_MEMORY_BYTES
         options.log_errors = False
@@ -478,7 +654,8 @@ def make_helpers(
             compiled = re2.compile(pattern, options)
         except re2.error as exc:
             raise ValueError(f"Invalid or unsupported RE2 pattern: {exc}") from exc
-        target = workspace.relative(path)
+        _, target_ws, local_path, prefix = _resolve_ws(path)
+        target = target_ws.relative(local_path)
         match_limit = MAX_RESULTS if max_matches is None else min(MAX_RESULTS, max_matches)
         automatic_match_limit = max_matches is None or max_matches > MAX_RESULTS
         results = []
@@ -486,13 +663,31 @@ def make_helpers(
         if match_limit <= 0:
             return results
 
-        def search_file(fd: int, info: os.stat_result, file_path: pathlib.Path) -> None:
+        def search_file(
+            fd: int,
+            info: os.stat_result,
+            file_path: pathlib.Path,
+            *,
+            explicit_file: bool = False,
+        ) -> None:
             nonlocal remaining
             if not stat.S_ISREG(info.st_mode):
                 return
-            if file_path.suffix.lower() in _BINARY_EXTENSIONS:
+            suffix_lower = file_path.suffix.lower()
+            if suffix_lower in _BINARY_EXTENSIONS:
                 budget.files_skipped += 1
                 return
+            display_name = f"{prefix}{file_path}" if prefix else str(file_path)
+            if not explicit_file and not include_ignored:
+                fname = file_path.name
+                if fname in _LOCK_OR_GENERATED_FILENAMES or fname.lower().endswith(_GENERATED_SUFFIXES):
+                    budget.files_skipped += 1
+                    budget.record_data_file(display_name)
+                    return
+                if suffix_lower in _DATA_EXTENSIONS and info.st_size > _LARGE_DATA_FILE_BYTES:
+                    budget.files_skipped += 1
+                    budget.record_data_file(display_name)
+                    return
 
             sniff_limit = _MINIFIED_SNIFF_BYTES if info.st_size > _MINIFIED_SIZE_CAP else _SNIFF_BYTES
             prefix_buf = bytearray()
@@ -503,11 +698,11 @@ def make_helpers(
                 prefix_buf.extend(chunk)
             if not budget.has_time():
                 return
-            prefix = bytes(prefix_buf)
-            if b"\x00" in prefix[:_SNIFF_BYTES]:
+            prefix_bytes = bytes(prefix_buf)
+            if b"\x00" in prefix_bytes[:_SNIFF_BYTES]:
                 budget.files_skipped += 1
                 return
-            if info.st_size > _MINIFIED_SIZE_CAP and b"\n" not in prefix and b"\r" not in prefix:
+            if info.st_size > _MINIFIED_SIZE_CAP and b"\n" not in prefix_bytes and b"\r" not in prefix_bytes:
                 budget.files_skipped += 1
                 return
 
@@ -518,17 +713,17 @@ def make_helpers(
             initial_remaining = budget.remaining_bytes
             allowed = min(MAX_FILE_BYTES, initial_remaining)
             probe_limit = allowed + 1
-            if len(prefix) >= probe_limit:
-                data = prefix[:probe_limit]
+            if len(prefix_bytes) >= probe_limit:
+                data = prefix_bytes[:probe_limit]
             else:
                 rest_buf = bytearray()
-                need = probe_limit - len(prefix)
+                need = probe_limit - len(prefix_bytes)
                 while len(rest_buf) < need and budget.has_time():
                     chunk = os.read(fd, min(64 * 1024, need - len(rest_buf)))
                     if not chunk:
                         break
                     rest_buf.extend(chunk)
-                data = prefix + bytes(rest_buf)
+                data = prefix_bytes + bytes(rest_buf)
             budget.remaining_bytes = max(0, initial_remaining - min(len(data), allowed))
 
             complete = (
@@ -540,18 +735,22 @@ def make_helpers(
                 if len(data) > initial_remaining or budget.remaining_bytes <= 0:
                     budget.mark_truncated("bytes")
                 elif budget.has_time():
-                    budget.record_oversized(str(file_path), info.st_size)
+                    budget.record_oversized(display_name, info.st_size)
                     budget.mark_truncated("file_bytes")
 
             content = _decode(data[:allowed], complete)
             budget.files_scanned += 1
-            file_name = str(file_path)
-            file_size = len(os.fsencode(file_name))
+            file_size = len(os.fsencode(display_name))
+            file_match_count = 0
             for number, line in enumerate(_search_lines(content, complete), 1):
                 if not budget.has_time():
                     return
                 match = compiled.search(line)
                 if match:
+                    if max_per_file is not None and file_match_count >= max_per_file:
+                        if omitted_per_file is not None:
+                            omitted_per_file[display_name] = omitted_per_file.get(display_name, 0) + 1
+                        continue
                     if remaining <= file_size + 48:
                         remaining = 0
                         budget.mark_truncated("result_bytes")
@@ -563,28 +762,43 @@ def make_helpers(
                         return
                     clipped = _clip_matched_line(line, match, line_limit)
                     remaining -= file_size + len(clipped.encode("utf-8")) + 48
-                    results.append({"file": file_name, "line_number": number, "line": clipped})
+                    results.append({"file": display_name, "line_number": number, "line": clipped})
+                    file_match_count += 1
                     if len(results) >= match_limit:
                         if automatic_match_limit:
                             budget.mark_truncated("max_matches")
                         return
 
+        select_dir = (lambda d: not exclude_fn(d.parts, True)) if exclude_fn is not None else None
         try:
-            with workspace.open(target) as (fd, info):
+            with target_ws.open(target) as (fd, info):
                 if stat.S_ISREG(info.st_mode):
-                    search_file(fd, info, target)
+                    if exclude_fn is None or not exclude_fn(target.parts, False):
+                        search_file(fd, info, target, explicit_file=True)
                 else:
-                    for parent_fd, file_path in workspace.files(fd, target, budget):
+                    for parent_fd, file_path in target_ws.files(
+                        fd,
+                        target,
+                        budget,
+                        include_hidden=include_ignored,
+                        include_hidden_dirs=include_ignored,
+                        select_directory=select_dir,
+                        respect_gitignore=not include_ignored,
+                        skip_vendor_dirs=not include_ignored,
+                    ):
                         if len(results) >= match_limit or remaining == 0:
                             break
                         if budget.remaining_bytes <= 0:
                             budget.mark_truncated("bytes")
                             break
+                        if exclude_fn is not None and exclude_fn(file_path.parts, False):
+                            budget.files_skipped += 1
+                            continue
                         if file_path.suffix.lower() in _BINARY_EXTENSIONS:
                             budget.files_skipped += 1
                             continue
                         try:
-                            with workspace.open_entry(parent_fd, file_path.name) as (file_fd, file_info):
+                            with target_ws.open_entry(parent_fd, file_path.name) as (file_fd, file_info):
                                 search_file(file_fd, file_info, file_path)
                         except TimeoutError:
                             raise
@@ -601,18 +815,54 @@ def make_helpers(
         max_matches: int | None = None,
         *,
         allow_partial: bool = False,
+        max_per_file: int | None = None,
+        exclude: list[str] | tuple[str, ...] | str | None = None,
+        exclude_tests: bool = False,
+        fixed_string: bool = False,
+        include_ignored: bool = False,
     ) -> list[dict]:
         budget = new_budget()
-        results = search(pattern, path, max_matches, budget)
+        results = search(
+            pattern,
+            path,
+            max_matches,
+            budget,
+            max_per_file=max_per_file,
+            exclude=exclude,
+            exclude_tests=exclude_tests,
+            fixed_string=fixed_string,
+            include_ignored=include_ignored,
+        )
         if budget.truncated and not allow_partial:
             raise RuntimeError(budget.format_truncation())
         return results
 
-    def grep_summary(pattern: str, path: str = ".", max_matches: int | None = None) -> str:
+    def grep_summary(
+        pattern: str,
+        path: str = ".",
+        max_matches: int | None = None,
+        *,
+        max_per_file: int | None = 20,
+        exclude: list[str] | tuple[str, ...] | str | None = None,
+        exclude_tests: bool = False,
+        fixed_string: bool = False,
+        include_ignored: bool = False,
+    ) -> str:
         """Grep with compact output grouped by file. Returns a formatted string."""
         budget = new_budget()
+        omitted_per_file: dict[str, int] = {}
         results = search(
-            pattern, path, max_matches, budget, line_bytes_limit=MAX_SUMMARY_LINE_CHARS,
+            pattern,
+            path,
+            max_matches,
+            budget,
+            line_bytes_limit=MAX_SUMMARY_LINE_CHARS,
+            max_per_file=max_per_file,
+            omitted_per_file=omitted_per_file,
+            exclude=exclude,
+            exclude_tests=exclude_tests,
+            fixed_string=fixed_string,
+            include_ignored=include_ignored,
         )
         if not results:
             return budget.format_truncation() if budget.truncated else "No matches found."
@@ -628,8 +878,16 @@ def make_helpers(
         else:
             lines.append(f"{len(results)} matches in {len(grouped)} files:")
         for file, matches in grouped.items():
-            lines.append(f"\n  {file} ({len(matches)} matches):")
+            omitted = omitted_per_file.get(file, 0)
+            if omitted:
+                lines.append(f"\n  {file} ({len(matches) + omitted} matches, showing {len(matches)}):")
+            else:
+                lines.append(f"\n  {file} ({len(matches)} matches):")
             lines.extend(f"    L{match['line_number']}: {match['line']}" for match in matches)
+            if omitted:
+                lines.append(
+                    f"    ... (+{omitted} more in {file}; pass max_per_file=None or path='{file}' to see all)"
+                )
         return "\n".join(lines)
 
     def grep_read(
@@ -639,6 +897,12 @@ def make_helpers(
         context_lines: int = 0,
         max_matches: int | None = None,
         max_bytes_read: int | None = None,
+        *,
+        max_per_file: int | None = None,
+        exclude: list[str] | tuple[str, ...] | str | None = None,
+        exclude_tests: bool = False,
+        fixed_string: bool = False,
+        include_ignored: bool = False,
     ) -> dict:
         """Return grouped matches and bounded contents or excerpts of matching files."""
         if max_files < 0:
@@ -646,10 +910,20 @@ def make_helpers(
         if context_lines < 0:
             raise ValueError("context_lines must be non-negative")
         budget = new_budget()
-        results = search(pattern, path, max_matches, budget)
+        results = search(
+            pattern,
+            path,
+            max_matches,
+            budget,
+            max_per_file=max_per_file,
+            exclude=exclude,
+            exclude_tests=exclude_tests,
+            fixed_string=fixed_string,
+            include_ignored=include_ignored,
+        )
         if not results:
             summary = budget.format_truncation() if budget.truncated else "No matches found."
-            return {
+            empty_response: dict = {
                 "matches": {},
                 "files": {},
                 "summary": summary,
@@ -658,6 +932,11 @@ def make_helpers(
                 "files_scanned": budget.files_scanned,
                 "files_skipped": budget.files_skipped,
             }
+            if budget.skipped_vendor_dirs:
+                empty_response["skipped_vendor_dirs"] = list(budget.skipped_vendor_dirs)
+            if budget.skipped_data_files:
+                empty_response["skipped_data_files"] = list(budget.skipped_data_files)
+            return empty_response
 
         limit = byte_limit(max_bytes_read)
         grouped: dict[str, list[dict]] = {}
@@ -720,14 +999,31 @@ def make_helpers(
         }
         if budget.oversized_files:
             response["oversized_files"] = list(budget.oversized_files)
+        if budget.skipped_vendor_dirs:
+            response["skipped_vendor_dirs"] = list(budget.skipped_vendor_dirs)
+        if budget.skipped_data_files:
+            response["skipped_data_files"] = list(budget.skipped_data_files)
         return response
 
-    def glob_files(pattern: str, include_ignored: bool = False) -> list[str]:
+    def glob_files(
+        pattern: str,
+        include_ignored: bool = False,
+        *,
+        exclude: list[str] | tuple[str, ...] | str | None = None,
+        exclude_tests: bool = False,
+    ) -> list[str]:
         if not pattern:
             raise ValueError("Unacceptable pattern: ''")
-        if len(pattern) > MAX_PATTERN_LENGTH:
+        target_ws = workspace
+        prefix = ""
+        local_pattern = pattern
+        aliased = _parse_alias_target(pattern, "*")
+        if aliased is not None:
+            _, target_ws, local_pattern, prefix = aliased
+        if len(local_pattern) > MAX_PATTERN_LENGTH:
             raise ValueError("Glob pattern exceeds the length limit")
-        pattern_path = pathlib.Path(pattern)
+        exclude_fn = _compile_exclude_matcher(exclude, exclude_tests=exclude_tests)
+        pattern_path = pathlib.Path(local_pattern)
         parts = pattern_path.parts
         if pattern_path.is_absolute():
             raise PermissionError("Access denied: absolute glob patterns are not allowed")
@@ -737,12 +1033,13 @@ def make_helpers(
             raise ValueError("'**' can only be an entire path component")
         if len(parts) > MAX_PATH_DEPTH:
             raise ValueError("Glob pattern exceeds the workspace depth limit")
-        if not parts or pattern.endswith("/"):
+        if not parts or local_pattern.endswith("/"):
             return []
         if parts[-1] == "**":
             parts = parts + ("*",)
 
         explicit_dot_dirs = any(part.startswith(".") for part in parts[:-1] if part != "**")
+        explicit_vendor_dir = any(part in _DEFAULT_VENDOR_DIRS for part in parts[:-1])
         selectors = [
             None if part == "**" else re.compile(translate(part))
             for part in parts
@@ -764,6 +1061,8 @@ def make_helpers(
             return states
 
         def select_directory(path):
+            if exclude_fn is not None and exclude_fn(path.parts, True):
+                return False
             if path.name.startswith("."):
                 parent_states = positions(path.parent) if len(path.parts) > 1 else {0}
                 for index in parent_states:
@@ -783,19 +1082,22 @@ def make_helpers(
         budget = new_budget()
         remaining = MAX_RESULT_BYTES
         root = pathlib.Path(".")
-        with workspace.open(root, directory=True) as (fd, _):
-            for _, path in workspace.files(
+        with target_ws.open(root, directory=True) as (fd, _):
+            for _, path in target_ws.files(
                 fd,
                 root,
                 budget,
                 include_hidden=True,
-                include_hidden_dirs=explicit_dot_dirs,
+                include_hidden_dirs=explicit_dot_dirs or include_ignored,
                 select_directory=select_directory,
                 respect_gitignore=not include_ignored,
+                skip_vendor_dirs=not include_ignored and not explicit_vendor_dir,
             ):
+                if exclude_fn is not None and exclude_fn(path.parts, False):
+                    continue
                 if len(parts) not in positions(path):
                     continue
-                name = str(path)
+                name = f"{prefix}{path}" if prefix else str(path)
                 remaining -= len(os.fsencode(name)) + 8
                 if remaining < 0:
                     budget.mark_truncated("result_bytes")
@@ -808,21 +1110,45 @@ def make_helpers(
             raise RuntimeError(budget.format_truncation())
         return sorted(matches)
 
-    def tree(path: str = ".", max_depth: int = 3) -> str:
+    def tree(
+        path: str = ".",
+        max_depth: int = 3,
+        *,
+        include_ignored: bool = False,
+        include_hidden: bool = False,
+        exclude: list[str] | tuple[str, ...] | str | None = None,
+    ) -> str:
         if max_depth < 0:
             raise ValueError("max_depth must be non-negative")
-        target = workspace.relative(path)
+        exclude_fn = _compile_exclude_matcher(exclude, exclude_tests=False)
+        _, target_ws, local_path, prefix = _resolve_ws(path)
+        target = target_ws.relative(local_path)
         budget = new_budget()
-        lines = [str(target)]
+        root_label = f"{prefix.rstrip('/')}/{target}" if prefix and str(target) != "." else (prefix.rstrip("/") or str(target))
+        lines = [root_label]
         remaining = MAX_RESULT_BYTES
         depth_limit = min(max_depth, MAX_PATH_DEPTH - len(target.parts) - 1)
-        ancestor_layers = workspace.load_ancestor_gitignore_layers(target)
+        respect_gi = not include_ignored
+        ancestor_layers = target_ws.load_ancestor_gitignore_layers(target) if respect_gi else ()
 
-        def walk(fd: int, rel: pathlib.Path, prefix: str, depth: int, layers) -> None:
+        def walk(fd: int, rel: pathlib.Path, prefix_str: str, depth: int, layers) -> None:
             nonlocal remaining
-            raw_entries, next_layers = workspace.scan_dir_entries(
-                fd, rel, budget, include_hidden=False, respect_gitignore=True, ancestor_layers=layers,
+            raw_entries, next_layers = target_ws.scan_dir_entries(
+                fd,
+                rel,
+                budget,
+                include_hidden=include_hidden or include_ignored,
+                include_hidden_dirs=include_hidden or include_ignored,
+                respect_gitignore=respect_gi,
+                skip_vendor_dirs=not include_ignored,
+                ancestor_layers=layers,
             )
+            if exclude_fn is not None:
+                raw_entries = [
+                    (is_dir, name)
+                    for is_dir, name in raw_entries
+                    if not exclude_fn(rel.parts + (name,), is_dir)
+                ]
             entries = sorted((not is_dir, name) for is_dir, name in raw_entries)
             for index, (is_file, name) in enumerate(entries):
                 if len(lines) >= MAX_RESULTS:
@@ -831,7 +1157,7 @@ def make_helpers(
                 if not budget.has_time():
                     break
                 last = index == len(entries) - 1
-                line = prefix + ("└── " if last else "├── ") + name
+                line = prefix_str + ("└── " if last else "├── ") + name
                 remaining -= len(os.fsencode(line)) + 1
                 if remaining < 0:
                     budget.mark_truncated("result_bytes")
@@ -845,18 +1171,18 @@ def make_helpers(
                     budget.mark_truncated("entries")
                 else:
                     try:
-                        with workspace.open_entry(fd, name, directory=True) as (child_fd, _):
+                        with target_ws.open_entry(fd, name, directory=True) as (child_fd, _):
                             walk(
                                 child_fd,
                                 rel / name,
-                                prefix + ("    " if last else "│   "),
+                                prefix_str + ("    " if last else "│   "),
                                 depth + 1,
                                 next_layers,
                             )
                     except OSError:
                         continue
 
-        with workspace.open(target, directory=True) as (fd, _):
+        with target_ws.open(target, directory=True) as (fd, _):
             if depth_limit < 0:
                 budget.mark_truncated("path_depth")
             elif ancestor_layers is not None:
@@ -868,14 +1194,15 @@ def make_helpers(
     def _parse_python_ast(path: str, budget: ScanBudget) -> tuple[ast.Module, list[str]]:
         if not budget.has_time():
             raise TimeoutError("Workspace read deadline exceeded")
-        target = workspace.relative(path)
-        with workspace.open(target) as (_, info):
+        ws_idx, target_ws, local_path, _ = _resolve_ws(path)
+        target = target_ws.relative(local_path)
+        with target_ws.open(target) as (_, info):
             if not stat.S_ISREG(info.st_mode):
                 raise IsADirectoryError(str(target))
             if info.st_size > MAX_AST_BYTES:
                 raise ValueError(f"File '{path}' exceeds AST size limit ({MAX_AST_BYTES} bytes)")
             version = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
-        cache_key = (target, version)
+        cache_key = (ws_idx, target, version)
         with cache_lock:
             cached = ast_cache.get(cache_key)
             if cached is not None:
@@ -1025,16 +1352,20 @@ def make_helpers(
         hits.sort(key=lambda item: item["line_number"])
         return hits
 
-    def outline(path: str) -> dict:
+    def outline(path: str, parent: str | None = None) -> dict:
         """Return classes, functions, methods, decorators, fields, and line spans for a Python file.
 
         Each entry includes ``parent`` (``None`` for module-level definitions, or the
-        enclosing qualified name) and ``depth`` (``0`` for module-level, ``>= 1`` for
-        methods and nested definitions).
+        enclosing qualified name), ``depth`` (``0`` for module-level, ``>= 1`` for
+        methods and nested definitions), ``start_line``, ``end_line``, and ``line_span``.
         """
+        if parent is not None and (not isinstance(parent, str) or not parent.strip()):
+            raise ValueError("parent must be a non-empty string")
         budget = new_budget()
         parsed, lines = _parse_python_ast(path, budget)
-        target = workspace.relative(path)
+        _, target_ws, local_path, prefix = _resolve_ws(path)
+        target = target_ws.relative(local_path)
+        display_path = f"{prefix}{target}" if prefix else str(target)
 
         classes: list[dict] = []
         functions: list[dict] = []
@@ -1080,6 +1411,7 @@ def make_helpers(
                     "bases": [_format_expr_brief(base) for base in stmt.bases],
                     "start_line": stmt.lineno,
                     "end_line": end_line,
+                    "line_span": [stmt.lineno, end_line],
                     "lines": end_line - stmt.lineno + 1,
                     "decorators": _extract_decorators(stmt),
                     "fields": fields,
@@ -1111,6 +1443,7 @@ def make_helpers(
                     "kind": "async_function" if isinstance(stmt, ast.AsyncFunctionDef) else "function",
                     "start_line": stmt.lineno,
                     "end_line": end_line,
+                    "line_span": [stmt.lineno, end_line],
                     "lines": end_line - stmt.lineno + 1,
                     "decorators": _extract_decorators(stmt),
                 }
@@ -1149,8 +1482,27 @@ def make_helpers(
                     for child in reversed(case.body):
                         stack.append((child, scope_chain, cls_dict))
 
+        if parent is not None:
+            parent_key = parent.strip()
+            matched_classes = [
+                c for c in classes
+                if c["name"] == parent_key or c["qualified"] == parent_key or c["parent"] == parent_key
+            ]
+            matched_functions = [f for f in functions if f["parent"] == parent_key]
+            seen_fns = {(f["qualified"], f["start_line"]) for f in matched_functions}
+            for cls_item in classes:
+                if cls_item["name"] == parent_key or cls_item["qualified"] == parent_key:
+                    for method in cls_item["methods"]:
+                        key = (method["qualified"], method["start_line"])
+                        if key not in seen_fns:
+                            seen_fns.add(key)
+                            matched_functions.append(method)
+            matched_functions.sort(key=lambda item: item["start_line"])
+            classes = matched_classes
+            functions = matched_functions
+
         result: dict = {
-            "path": str(target),
+            "path": display_path,
             "total_lines": len(lines),
             "classes": classes,
             "functions": functions,

@@ -74,8 +74,8 @@ async def test_mcp_sessions_progress_independently_and_serialize_calls(tmp_path,
 
     limiter = server.to_thread.current_default_thread_limiter()
     monkeypatch.setattr(limiter, "total_tokens", 2)
-    first_id = json.loads(await server.rlm_start(str(tmp_path), "first", max_execute_calls=2))["session_id"]
-    other_id = json.loads(await server.rlm_start(str(tmp_path), "other"))["session_id"]
+    first_id = (await server.rlm_start(str(tmp_path), "first", max_execute_calls=2))["session_id"]
+    other_id = (await server.rlm_start(str(tmp_path), "other"))["session_id"]
     entered = threading.Event()
     resume = threading.Event()
 
@@ -90,16 +90,16 @@ async def test_mcp_sessions_progress_independently_and_serialize_calls(tmp_path,
         assert await asyncio.to_thread(entered.wait, 3)
         queued = asyncio.create_task(server.rlm_execute(first_id, "print(x + 1)", "usage"))
         other = await asyncio.wait_for(server.rlm_execute(other_id, "print('other session')"), timeout=3)
-        assert json.loads(other)["stdout"] == "other session\n"
+        assert other["stdout"] == "other session\n"
         assert not first.done()
         assert not queued.done()
 
         resume.set()
-        first_result, queued_result = map(json.loads, await asyncio.gather(first, queued))
+        first_result, queued_result = await asyncio.gather(first, queued)
         assert first_result["usage"]["execute_calls_used"] == 1
         assert queued_result["usage"]["execute_calls_used"] == 2
         assert queued_result["stdout"] == "42\n"
-        over_budget = json.loads(await server.rlm_execute(first_id, "print(x)"))
+        over_budget = await server.rlm_execute(first_id, "print(x)")
         assert "Execution call limit exceeded" in over_budget["error"]
     finally:
         resume.set()
@@ -112,7 +112,7 @@ async def test_mcp_sessions_progress_independently_and_serialize_calls(tmp_path,
 async def test_mcp_start_preserves_positional_timeout_and_metadata(tmp_path):
     from rlm_tools import server
 
-    result = json.loads(await server.rlm_start(str(tmp_path), "test", 15_000, 50, 50, 1, True, True))
+    result = await server.rlm_start(str(tmp_path), "test", 15_000, 50, 50, 1, True, True)
     try:
         assert result["limits"]["execution_timeout_seconds"] == 1
         assert "strategy" in result
@@ -659,7 +659,7 @@ def test_dynamic_execution_timeout_defaults(external_test_roots, tmp_path, monke
     monkeypatch.setattr(llm_bridge, "get_client", lambda *a, **kw: llm_bridge._ClaudeCLIClient())
     cli_start = json.loads(server_module._rlm_start(str(tmp_path), "cli timeout"))
     try:
-        assert cli_start["limits"]["execution_timeout_seconds"] == 180
+        assert cli_start["limits"]["execution_timeout_seconds"] == 300
     finally:
         server_module._rlm_end(cli_start["session_id"])
 
@@ -748,8 +748,8 @@ def test_rlm_end_returns_usage_and_budget_warning_and_outline_in_sandbox(externa
     sid = started["session_id"]
     try:
         funcs = " ".join(started["available_functions"])
-        assert "outline(path)" in funcs
-        assert "start_line=None, end_line=None" in funcs
+        assert "outline(path, parent=None)" in funcs
+        assert "start_line=None, end_line=None, numbered=False" in funcs
         assert "explicit max_matches caps count without error" in funcs
 
         out1 = json.loads(server_module._rlm_execute(
@@ -903,3 +903,148 @@ def test_rlm_start_lists_other_open_sessions(tmp_path, monkeypatch):
     finally:
         server._rlm_end(sid2)
         server._rlm_end(sid3)
+
+
+@pytest.mark.asyncio
+async def test_mcp_call_tool_returns_single_level_structured_content_and_tolerant_session_id(tmp_path):
+    from rlm_tools import server
+
+    content, structured = await server.mcp.call_tool(
+        "rlm_start", {"path": str(tmp_path), "query": "structured check"}
+    )
+    assert "result" not in structured
+    sid = structured["session_id"]
+    assert isinstance(sid, str) and sid
+    assert "limits" in structured
+    assert "available_functions" in structured
+    assert json.loads(content[0].text)["session_id"] == sid
+
+    try:
+        exec_content, exec_structured = await server.mcp.call_tool(
+            "rlm_execute", {"session_id": sid, "code": "print('ok')"}
+        )
+        assert "result" not in exec_structured
+        assert exec_structured == {"stdout": "ok\n", "error": None}
+        assert json.loads(exec_content[0].text) == {"stdout": "ok\n", "error": None}
+
+        # Missing session_id returns actionable error instead of Pydantic validation error.
+        _, missing_structured = await server.mcp.call_tool(
+            "rlm_execute", {"code": "print(1)"}
+        )
+        assert "rlm_start" in missing_structured["error"]
+        assert "session_id" in missing_structured["error"]
+
+        _, missing_end = await server.mcp.call_tool("rlm_end", {})
+        assert "rlm_start" in missing_end["error"]
+
+        # Integer session_id is coerced to str without validation error.
+        _, int_structured = await server.mcp.call_tool(
+            "rlm_execute", {"session_id": 12345, "code": "print(1)"}
+        )
+        assert "Session '12345' not found" in int_structured["error"]
+        assert "rlm_start" in int_structured["error"]
+    finally:
+        _, end_structured = await server.mcp.call_tool("rlm_end", {"session_id": sid})
+        assert end_structured["success"] is True
+
+
+def test_rlm_start_reports_other_sessions_info_and_reaped_count(tmp_path, monkeypatch):
+    from rlm_tools import server
+    from rlm_tools.session import SessionManager
+
+    mgr = SessionManager(max_sessions=5, timeout_minutes=5, idle_evict_seconds=60.0)
+    monkeypatch.setattr(server, "session_manager", mgr)
+    monkeypatch.setattr(server, "_sandboxes", {})
+
+    s1 = json.loads(server._rlm_start(str(tmp_path), "first"))["session_id"]
+    s2 = json.loads(server._rlm_start(str(tmp_path), "second"))["session_id"]
+    mgr.get(s1).last_used -= 120  # stale (>= 60s)
+    mgr.get(s2).last_used -= 400  # expired (> 300s)
+
+    s3_data = json.loads(server._rlm_start(str(tmp_path), "third"))
+    s3 = s3_data["session_id"]
+    try:
+        assert s3_data["reaped_expired_sessions"] == 1
+        assert s3_data["other_open_sessions"] == [s1]
+        info = s3_data["other_open_sessions_info"]
+        assert len(info) == 1
+        assert info[0]["session_id"] == s1
+        assert info[0]["stale"] is True
+        assert info[0]["active"] is False
+    finally:
+        server._rlm_end(s1)
+        server._rlm_end(s3)
+
+
+def test_rlm_execute_per_call_timeout_override_preserves_worker(tmp_path):
+    started = json.loads(_rlm_start(str(tmp_path), "timeout override", execution_timeout_seconds=1))
+    sid = started["session_id"]
+    try:
+        json.loads(_rlm_execute(sid, "kept = 'still here'"))
+        # Slow helper hits 1s timeout; worker stays alive and keeps variables.
+        def slow():
+            import time
+            time.sleep(1.3)
+            return "late"
+
+        from rlm_tools import server
+        server._sandboxes[sid].register_tool("slow", slow)
+        timed_out = json.loads(_rlm_execute(sid, "print(slow())", timeout_seconds=1))
+        assert "TimeoutError" in timed_out["error"]
+
+        # Same slow helper succeeds when per-call timeout_seconds=3 is passed.
+        ok = json.loads(_rlm_execute(sid, "print(kept, slow())", timeout_seconds=3))
+        assert ok["error"] is None
+        assert ok["stdout"].strip() == "still here late"
+    finally:
+        _rlm_end(sid)
+
+
+def test_extra_paths_multi_root_routing_and_security(tmp_path, monkeypatch):
+    from rlm_tools import access_policy, server
+
+    primary = tmp_path / "svc_a"
+    secondary = tmp_path / "svc_b"
+    forbidden = tmp_path / "secret_repo"
+    for d in (primary, secondary, forbidden):
+        d.mkdir()
+
+    (primary / "app.py").write_text("def from_a():\n    return 1\n")
+    (secondary / "app.py").write_text("def from_b():\n    return 2\n")
+    (secondary / ".env").write_text("TOP_SECRET=1\n")
+
+    monkeypatch.setenv("RLM_ALLOWED_ROOTS", f"{primary}{os.pathsep}{secondary}")
+    monkeypatch.setenv("RLM_EXTERNAL_ROOTS", str(primary))
+    access_policy.workspace_policy.cache_clear()
+    try:
+        # Unauthorized extra_paths rejected
+        denied = json.loads(server._rlm_start(str(primary), "test", extra_paths=[str(forbidden)]))
+        assert "RLM_ALLOWED_ROOTS" in denied["error"]
+
+        # Primary is external-enabled, secondary is NOT -> allow_external must be False
+        started = json.loads(server._rlm_start(str(primary), "multi", extra_paths=[str(secondary)]))
+        sid = started["session_id"]
+        try:
+            assert "llm_query" not in " ".join(started["available_functions"])
+            assert started["roots"]["primary"] == str(primary.resolve())
+            assert started["roots"]["extra"] == {"svc_b": str(secondary.resolve())}
+
+            res = json.loads(server._rlm_execute(
+                sid,
+                "a = read_file('app.py')\n"
+                "b_alias = read_file('@svc_b/app.py', numbered=True)\n"
+                f"b_abs = read_file({str((secondary / 'app.py').resolve())!r})\n"
+                "g_b = grep_summary('from_b', path='@svc_b')\n"
+                "o_b = outline('@svc_b/app.py')\n"
+                "print(a.splitlines()[0], '|', b_alias.splitlines()[0], '|', o_b['path'], '|', len(g_b) > 0, '|', b_abs == read_file('@svc_b/app.py'))",
+            ))
+            assert res["error"] is None
+            assert res["stdout"].strip() == "def from_a(): | 1: def from_b(): | @svc_b/app.py | True | True"
+
+            # Private files inside extra_paths remain blocked
+            env_err = json.loads(server._rlm_execute(sid, "read_file('@svc_b/.env')"))
+            assert "PermissionError" in env_err["error"]
+        finally:
+            server._rlm_end(sid)
+    finally:
+        access_policy.workspace_policy.cache_clear()

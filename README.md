@@ -280,10 +280,10 @@ A grant covers the named directory and its descendants. Keep private repositorie
 | `RLM_CHILD_MAX_TOOL_CHARS` | `24000` | Max characters per individual tool result returned to an `rlm_recurse()` child |
 | `RLM_CHILD_MAX_TOTAL_TOOL_CHARS` | `96000` | Cumulative tool-result character budget per `rlm_recurse()` child run |
 | `RLM_MAX_SESSIONS` | `16` | Max concurrent sessions (idle sessions over `RLM_IDLE_EVICT_SECONDS` are LRU-evicted at the cap) |
-| `RLM_SESSION_TIMEOUT` | `10` | Session timeout in minutes |
+| `RLM_SESSION_TIMEOUT` | `5` | Session timeout in minutes |
 | `RLM_IDLE_EVICT_SECONDS` | `60` | Minimum idle seconds before an inactive session can be evicted at `RLM_MAX_SESSIONS` |
 | `RLM_MAX_MEMORY_BYTES` | `67108864` (64 MiB) | Default per-session retained memory cap in bytes |
-| `RLM_EXECUTION_TIMEOUT_SECONDS` | `30` (`60` external API, `180` `claude-cli`) | Default per-`rlm_execute` timeout in seconds when not passed to `rlm_start` |
+| `RLM_EXECUTION_TIMEOUT_SECONDS` | `30` (`60` external API, `300` `claude-cli`) | Default per-`rlm_execute` timeout in seconds when not passed to `rlm_start` |
 | `RLM_MAX_SCAN_BYTES` | `268435456` (256 MiB) | Max bytes read per workspace scan (`grep*` / `scan_metadata`) |
 | `RLM_MAX_SCAN_ENTRIES` | `100000` | Max directory entries visited per workspace scan |
 | `RLM_MAX_SCAN_SECONDS` | `15.0` | Max wall-clock seconds per workspace scan |
@@ -307,7 +307,7 @@ To power `llm_query()` and `rlm_recurse()` from an existing Claude Code subscrip
 
 - **Explicit opt-in only:** `RLM_SUB_PROVIDER=claude-cli` (aliases `claude_cli`, `claude-code`) is never selected in `auto` mode.
 - **No token extraction:** `rlm-tools` never reads or passes your OAuth token. Instead, it runs `claude -p` as a subprocess with `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, and nested-session variables (`CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_SSE_PORT`) stripped from the child environment, inside a temporary working directory with tools disabled, an empty strict MCP config (`{"mcpServers":{}}`), `--setting-sources ""`, and `--safe-mode`.
-- **Latency & usage limits:** Each call starts a new `claude -p` process (~1–2 seconds of startup overhead per call), so it is slower than direct API calls and counts toward your Claude subscription usage limits. When running `llm_query_batched()` or `rlm_recurse()`, `execution_timeout_seconds` defaults to `180` for `claude-cli`, and you can adjust `RLM_CLI_MAX_CONCURRENCY` (default `8`) or `RLM_SUB_MODEL` (default `haiku`) as needed.
+- **Latency & usage limits:** Each call starts a new `claude -p` process (~1–2 seconds of startup overhead per call), so it is slower than direct API calls and counts toward your Claude subscription usage limits. When running `llm_query_batched()` or `rlm_recurse()`, `execution_timeout_seconds` defaults to `300` for `claude-cli`, and you can adjust `RLM_CLI_MAX_CONCURRENCY` (default `8`) or `RLM_SUB_MODEL` (default `haiku`) as needed.
 
 ## Security
 

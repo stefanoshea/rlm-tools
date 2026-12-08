@@ -81,7 +81,7 @@ def render_policy_block() -> str:
         "`grep_summary`, `grep_read`, `glob_files`, `tree`, `outline`, `enclosing`, `find_assignments`) "
         "and f-strings — do not import "
         "`os`, `glob`, `pathlib`, or `ast`, and do not call `open()`, `exec()`, `eval()`, "
-        "`getattr()`, `dir()`, `type()`, or `.format()`.\n"
+        "`getattr()`, `dir()`, or `.format()`.\n"
         "4. Aggregate in Python variables and print concise summaries rather than raw file dumps.\n\n"
         "Fallback rule:\n"
         "- Fall back to standard read/grep/glob if `rlm-tools` is unavailable or errors.\n"

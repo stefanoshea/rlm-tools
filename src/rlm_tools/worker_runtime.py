@@ -33,6 +33,8 @@ ALLOWED_MODULES = frozenset({
     "textwrap", "difflib", "statistics",
 })
 
+PREIMPORTED_MODULES = ("re", "json", "collections", "math")
+
 BLOCKED_BUILTINS = frozenset({
     "compile", "eval", "exec", "__import__", "breakpoint",
     "delattr", "dir", "exit", "getattr", "globals",
@@ -42,10 +44,61 @@ BLOCKED_BUILTINS = frozenset({
 })
 
 _ALLOWED_DUNDER_BUILTINS = frozenset({"__build_class__", "__debug__", "__name__"})
+_ALLOWED_DUNDER_ATTRS = frozenset({"__name__"})
 
 # Method names that reach arbitrary attributes by string at runtime, bypassing
-# the AST dot-attribute guard (e.g. "{0.__class__}".format(obj)).
-BLOCKED_METHODS = frozenset({"format", "format_map"})
+# the AST dot-attribute guard (e.g. "{0.__class__}".format(obj)), or expose type MRO.
+BLOCKED_METHODS = frozenset({"format", "format_map", "mro"})
+
+_SAFE_DIRECT_TYPES = frozenset({
+    bool, int, float, complex, str, bytes, bytearray,
+    list, tuple, dict, set, frozenset, range, slice, memoryview,
+    builtins.type(None),
+})
+
+
+class _SafeTypeRef:
+    """Opaque, non-callable type representation returned by sandbox type() for non-primitive types."""
+
+    __slots__ = ("_name",)
+
+    def __init__(self, name: str):
+        object.__setattr__(self, "_name", name)
+
+    def __getattribute__(self, name: str):
+        if name == "__name__":
+            return object.__getattribute__(self, "_name")
+        raise AttributeError(name)
+
+    def __repr__(self) -> str:
+        return f"<class '{object.__getattribute__(self, '_name')}'>"
+
+    def __eq__(self, other: object) -> bool:
+        if builtins.type(other) is _SafeTypeRef:
+            return object.__getattribute__(self, "_name") == object.__getattribute__(other, "_name")
+        return False
+
+    def __hash__(self) -> int:
+        return hash((_SafeTypeRef, object.__getattribute__(self, "_name")))
+
+
+def _safe_type(*args):
+    if len(args) != 1:
+        raise TypeError("type() takes 1 argument in the sandbox (3-argument class creation is blocked)")
+    obj = args[0]
+    cls = builtins.type(obj)
+    if cls in _SAFE_DIRECT_TYPES:
+        return cls
+    if isinstance(obj, BaseException) and issubclass(cls, BaseException):
+        return cls
+    if (
+        cls is not builtins.type
+        and cls is not object
+        and getattr(cls, "__module__", None) == "__sandbox__"
+        and not issubclass(cls, (ModuleType, HelperProxy, LocalTool, _SafeTypeRef))
+    ):
+        return cls
+    return _SafeTypeRef(cls.__name__)
 
 # Members of otherwise-safe stdlib modules that defeat the AST guard by resolving
 # attributes from a string name or wrapping functions to expose __wrapped__.
@@ -232,6 +285,8 @@ class HelperProxy:
         object.__setattr__(self, "_name", name)
 
     def __getattribute__(self, name: str):
+        if name == "__name__":
+            return object.__getattribute__(self, "_name")
         raise AttributeError(name)
 
     def __call__(self, *args, **kwargs):
@@ -260,12 +315,17 @@ class HelperProxy:
 
 
 class LocalTool:
-    __slots__ = ("_callback",)
+    __slots__ = ("_callback", "_name")
 
-    def __init__(self, callback):
+    def __init__(self, callback, name: str = ""):
         object.__setattr__(self, "_callback", callback)
+        object.__setattr__(self, "_name", name)
 
     def __getattribute__(self, name: str):
+        if name == "__name__":
+            tool_name = object.__getattribute__(self, "_name")
+            if tool_name:
+                return tool_name
         raise AttributeError(name)
 
     def __call__(self, *args, **kwargs):
@@ -292,6 +352,7 @@ class WorkerRuntime:
         self._max_memory_bytes = max_memory_bytes
         self._namespace: dict = {}
         self._final_result: dict | None = None
+        self._last_stdout_cursor: int = 0
         self._protected_bindings: dict[str, object] = {}
         self._setup_namespace()
 
@@ -305,12 +366,23 @@ class WorkerRuntime:
             if k not in BLOCKED_BUILTINS
             and (not k.startswith("_") or k in _ALLOWED_DUNDER_BUILTINS)
         }
-        safe_builtins["__import__"] = _make_restricted_import(ALLOWED_MODULES)
-        finalize_tool = LocalTool(self._finalize)
+        restricted_import = _make_restricted_import(ALLOWED_MODULES)
+        safe_builtins["__import__"] = restricted_import
+        safe_builtins["type"] = _safe_type
+        finalize_tool = LocalTool(self._finalize, name="rlm_finalize")
+        page_tool = LocalTool(self._page_output, name="page_output")
         self._namespace["__builtins__"] = safe_builtins
+        self._namespace["__name__"] = "__sandbox__"
         self._namespace["rlm_finalize"] = finalize_tool
+        self._namespace["page_output"] = page_tool
         self._protected_bindings["__builtins__"] = safe_builtins
+        self._protected_bindings["__name__"] = "__sandbox__"
         self._protected_bindings["rlm_finalize"] = finalize_tool
+        self._protected_bindings["page_output"] = page_tool
+        for mod_name in PREIMPORTED_MODULES:
+            mod = restricted_import(mod_name)
+            self._namespace[mod_name] = mod
+            self._protected_bindings[mod_name] = mod
 
     def register_tools(self, names: list[str]) -> None:
         for name in names:
@@ -322,18 +394,48 @@ class WorkerRuntime:
         self._final_result = {"final": value}
         return self._final_result
 
+    def _page_output(self, offset: int | None = None, limit: int | None = None) -> str:
+        saved = self._namespace.get("_last_stdout")
+        if not isinstance(saved, str) or not saved:
+            return "[no saved truncated output in _last_stdout]"
+        total = len(saved)
+        chunk_limit = (
+            limit
+            if type(limit) is int and limit > 0
+            else max(1, self._max_output_chars - 500)
+        )
+        if offset is not None:
+            if type(offset) is not int or offset < 0:
+                raise ValueError("offset must be a non-negative integer")
+            start = min(offset, total)
+        else:
+            start = min(self._last_stdout_cursor, total)
+        end = min(total, start + chunk_limit)
+        chunk = saved[start:end]
+        if offset is None:
+            self._last_stdout_cursor = end
+        remaining = total - end
+        if remaining > 0:
+            return (
+                f"{chunk}\n... [page: chars {start}-{end} of {total}; "
+                f"{remaining} chars remaining — call print(page_output())]"
+            )
+        return f"{chunk}\n... [end of _last_stdout: chars {start}-{end} of {total}]"
+
     def _validate_code(self, code: str) -> None:
         tree = ast.parse(code, mode="exec")
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute):
                 if node.attr.startswith("_"):
-                    raise PermissionError(
-                        f"Access to private attribute '{node.attr}' is not allowed in the sandbox"
-                    )
+                    if not (node.attr in _ALLOWED_DUNDER_ATTRS and isinstance(node.ctx, ast.Load)):
+                        raise PermissionError(
+                            f"Access to private attribute '{node.attr}' is not allowed in the sandbox"
+                        )
                 if node.attr in BLOCKED_METHODS:
+                    hint = "; use an f-string instead" if node.attr in {"format", "format_map"} else ""
+                    detail = " (it can resolve attributes by name)" if hint else ""
                     raise PermissionError(
-                        f"'{node.attr}' is not allowed in the sandbox "
-                        "(it can resolve attributes by name); use an f-string instead"
+                        f"'{node.attr}' is not allowed in the sandbox{detail}{hint}"
                     )
             elif isinstance(node, ast.MatchClass):
                 for attr in node.kwd_attrs:
@@ -354,9 +456,10 @@ class WorkerRuntime:
                         )
 
     @contextmanager
-    def _execution_timeout(self):
+    def _execution_timeout(self, timeout_seconds: int | None = None):
+        effective = self._execution_timeout_seconds if timeout_seconds is None else timeout_seconds
         if (
-            self._execution_timeout_seconds <= 0
+            effective <= 0
             or threading.current_thread() is not threading.main_thread()
             or not hasattr(signal, "SIGALRM")
         ):
@@ -365,19 +468,19 @@ class WorkerRuntime:
 
         def _raise_timeout(_signum, _frame):
             raise TimeoutError(
-                f"Execution timed out after {self._execution_timeout_seconds} seconds"
+                f"Execution timed out after {effective} seconds"
             )
 
         previous_handler = signal.getsignal(signal.SIGALRM)
         signal.signal(signal.SIGALRM, _raise_timeout)
-        signal.setitimer(signal.ITIMER_REAL, self._execution_timeout_seconds)
+        signal.setitimer(signal.ITIMER_REAL, effective)
         try:
             yield
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous_handler)
 
-    def execute(self, code: str) -> ExecuteResponse:
+    def execute(self, code: str, timeout_seconds: int | None = None) -> ExecuteResponse:
         full_limit = min(self._max_memory_bytes // 4, 2_000_000)
         stdout_capture = _OutputCapture(self._max_output_chars, full_limit=full_limit)
         error = None
@@ -385,7 +488,7 @@ class WorkerRuntime:
 
         try:
             with contextlib.redirect_stdout(stdout_capture):
-                with self._execution_timeout():
+                with self._execution_timeout(timeout_seconds):
                     self._validate_code(code)
                     exec(code, self._namespace)
         except BaseException as e:
@@ -393,14 +496,16 @@ class WorkerRuntime:
 
         stdout = stdout_capture.getvalue()
         if stdout_capture.truncated:
-            hint = ""
+            self._last_stdout_cursor = len(stdout)
+            more_chars = max(0, stdout_capture.total_chars - len(stdout))
+            hint = f"; {more_chars} more"
             if full_limit > 0:
                 saved_stdout = stdout_capture.full_getvalue()
                 self._namespace["_last_stdout"] = saved_stdout
                 if stdout_capture.full_truncated:
-                    hint = f" — first {len(saved_stdout)} chars in _last_stdout"
+                    hint = f"; {more_chars} more (first {len(saved_stdout)} in _last_stdout / page_output())"
                 else:
-                    hint = " — saved in _last_stdout"
+                    hint = f"; {more_chars} more — _last_stdout / page_output()"
             stdout += (
                 f"\n... [output truncated] ({len(stdout)}/{stdout_capture.total_chars} chars, "
                 f"{stdout_capture.kept_lines}/{stdout_capture.total_lines} lines){hint}"
@@ -630,7 +735,9 @@ def worker_main(
             continue
 
         if kind == "execute":
-            result = runtime.execute(message["code"])
+            raw_timeout = message.get("timeout_seconds")
+            call_timeout = raw_timeout if type(raw_timeout) is int and raw_timeout > 0 else None
+            result = runtime.execute(message["code"], timeout_seconds=call_timeout)
             response = {
                 "type": "execute_result",
                 "stdout": result.stdout,

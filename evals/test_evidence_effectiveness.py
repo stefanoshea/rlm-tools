@@ -38,13 +38,13 @@ def _explore(question, mode):
         if not evidence:
             return _read_request("app/catalog/repository.py", "repository")
 
-        imported = re.search(r"^from (\S+) import PRODUCT_CACHE_TTL$", evidence[0], re.M)
+        imported = re.search(r"^(?:\d+: )?from (\S+) import PRODUCT_CACHE_TTL$", evidence[0], re.M)
         facts = {}
         if imported:
             source = imported[1].replace(".", "/") + ".py"
             if len(evidence) == 1:
                 return _read_request(source, "registry")
-            constants = re.findall(r"^(\w+_CACHE_TTL): Final\[int\] = (\d+)$", evidence[1], re.M)
+            constants = re.findall(r"^(?:\d+: )?(\w+_CACHE_TTL): Final\[int\] = (\d+)$", evidence[1], re.M)
             facts = {name: int(value) for name, value in constants
                      if "List" in question or name == "PRODUCT_CACHE_TTL"}
         return SimpleNamespace(content=[SimpleNamespace(type="text", text=json.dumps(facts))],

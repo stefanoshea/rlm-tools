@@ -32,10 +32,18 @@ async def stdio_tools(workdir, *, env=None):
             assert reply["id"] == message["id"] and "error" not in reply, reply
             return reply["result"]
 
-    async def call(tool, **args):
+    async def call_raw(tool, **args):
         result = await send("tools/call", {"name": tool, "arguments": args})
         assert not result.get("isError"), result
-        return json.loads(result["content"][0]["text"])
+        return result
+
+    async def call(tool, **args):
+        result = await call_raw(tool, **args)
+        payload = json.loads(result["content"][0]["text"])
+        assert "structuredContent" in result
+        assert "result" not in result["structuredContent"]
+        assert result["structuredContent"] == payload
+        return payload
 
     try:
         with anyio.fail_after(30):

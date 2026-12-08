@@ -200,6 +200,9 @@ def test_claude_plugin_subagent_rlm_explorer():
         assert tool_name in disallowed
     for mcp_tool in ("rlm_start", "rlm_execute", "rlm_end"):
         assert mcp_tool in body
+    assert 'tools["mcp__plugin_rlm-tools_rlm-tools__rlm_start"]' in body
+    assert 'tools["mcp__plugin_rlm-tools_rlm-tools__rlm_execute"]' in body
+    assert "## rlm friction" in body
 
 
 def test_skill_and_agent_document_llm_budget_sizing_and_recurse_routing():
@@ -213,3 +216,4 @@ def test_skill_and_agent_document_llm_budget_sizing_and_recurse_routing():
         assert "llm_query" in text
         assert "not pasted text" in text
         assert "[BUDGET_EXHAUSTED]" in text
+        assert 'tools["mcp__plugin_rlm-tools_rlm-tools__rlm_start"]' in text
